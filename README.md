@@ -2,6 +2,8 @@
 
 A local web application for generating AI art and displaying it on an iDotMatrix 64x64 LED panel, with real-time overlays for clock, weather, Spotify, and sound visualization.
 
+![iDotMatrix AI Art Generator](screenshot.png)
+
 ## Features
 
 ### Core Features
