@@ -239,16 +239,17 @@ function encodeImagePackets(rgb) {
 //   - Last packet: writeValueWithResponse (flow control sync point)
 
 async function sendPacketGroups(groups) {
-    for (let g = 0; g < groups.length; g++) {
-        const packets = groups[g];
-        for (let p = 0; p < packets.length; p++) {
-            if (p === packets.length - 1) {
-                // Last packet in group: write WITH response (sync point)
-                await writeChar.writeValueWithResponse(packets[p]);
-            } else {
-                // Other packets: write WITHOUT response (fast)
-                await writeChar.writeValueWithoutResponse(packets[p]);
-            }
+    // Flatten all packets from all chunks into a single sequence.
+    // Only the very last packet uses writeValueWithResponse as a single
+    // end-to-end sync point. Everything else is fire-and-forget (fast path).
+    // Web Bluetooth guarantees ordering and provides backpressure automatically,
+    // so we don't need per-chunk sync points.
+    const allPackets = groups.flat();
+    for (let i = 0; i < allPackets.length; i++) {
+        if (i === allPackets.length - 1) {
+            await writeChar.writeValueWithResponse(allPackets[i]);
+        } else {
+            await writeChar.writeValueWithoutResponse(allPackets[i]);
         }
     }
 }

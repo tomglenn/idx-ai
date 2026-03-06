@@ -10,6 +10,7 @@ let microphone = null;
 let microphoneStream = null; // Keep reference to stream
 let gainNode = null; // Gain node to keep audio graph active
 let animationFrame = null;
+let backgroundIntervalId = null; // Fallback for when tab is hidden (rAF stops)
 let isVisualizing = false;
 let lastSendTime = 0;
 let visualizerMode = 'bars';  // 'bars' | 'radial' | 'pulse'
@@ -142,12 +143,33 @@ async function startVisualizer(deviceId = null) {
         
         // Start rendering loop
         renderLoop();
-        
+
+        // Keep running when tab is hidden: rAF stops, so fall back to setInterval
+        document.addEventListener('visibilitychange', onVisualizerVisibilityChange);
+
         console.log('[Visualizer] Started successfully, audio context state:', audioContext.state);
         return true;
     } catch (error) {
         console.error('[Visualizer] Failed to start:', error);
         throw error;
+    }
+}
+
+function onVisualizerVisibilityChange() {
+    if (!isVisualizing) return;
+
+    if (document.hidden) {
+        // Tab hidden — rAF has stopped. Start a setInterval to keep frames going.
+        if (!backgroundIntervalId) {
+            backgroundIntervalId = setInterval(renderLoop, 100); // ~10fps, plenty for BLE
+        }
+    } else {
+        // Tab visible again — cancel the interval and hand back to rAF.
+        if (backgroundIntervalId) {
+            clearInterval(backgroundIntervalId);
+            backgroundIntervalId = null;
+        }
+        animationFrame = requestAnimationFrame(renderLoop);
     }
 }
 
@@ -160,7 +182,14 @@ function stopVisualizer() {
         cancelAnimationFrame(animationFrame);
         animationFrame = null;
     }
-    
+
+    if (backgroundIntervalId) {
+        clearInterval(backgroundIntervalId);
+        backgroundIntervalId = null;
+    }
+
+    document.removeEventListener('visibilitychange', onVisualizerVisibilityChange);
+
     if (microphone) {
         microphone.disconnect();
         microphone = null;
@@ -196,137 +225,43 @@ function stopVisualizer() {
 
 function renderLoop() {
     if (!isVisualizing) return;
-    
-    if (!analyser) {
-        console.error('[Visualizer] Analyser not available');
-        return;
-    }
-    
-    // Check audio context state
-    if (audioContext && audioContext.state !== 'running') {
-        console.warn('[Visualizer] Audio context not running:', audioContext.state);
-        if (audioContext.state === 'suspended') {
-            audioContext.resume().catch(err => console.error('[Visualizer] Failed to resume:', err));
-        }
-    }
-    
-    // Check stream and track status
-    if (microphoneStream) {
-        const tracks = microphoneStream.getAudioTracks();
-        if (tracks.length > 0) {
-            const track = tracks[0];
-            if (track.readyState !== 'live') {
-                console.warn('[Visualizer] Audio track not live:', track.readyState);
-            }
-            if (track.muted) {
-                console.warn('[Visualizer] Audio track is muted!');
-            }
-            // Check if stream is still active
-            if (!microphoneStream.active) {
-                console.warn('[Visualizer] Stream is not active!');
-            }
-        }
-    }
-    
+
+    if (!analyser) return;
+
     // Get frequency data (128 bins with fftSize=256)
     const frequencyData = new Uint8Array(analyser.frequencyBinCount);
     analyser.getByteFrequencyData(frequencyData);
-    
-    // Get time domain data for amplitude - use Float32Array for better precision
-    const timeDataFloat = new Float32Array(analyser.frequencyBinCount);
-    analyser.getFloatTimeDomainData(timeDataFloat);
-    
-    // Also get byte version for comparison
-    const timeData = new Uint8Array(analyser.frequencyBinCount);
-    analyser.getByteTimeDomainData(timeData);
-    
-    // Calculate average amplitude from float data (more accurate)
-    let sum = 0;
-    for (let i = 0; i < timeDataFloat.length; i++) {
-        sum += Math.abs(timeDataFloat[i]);
-    }
-    const amplitude = sum / timeDataFloat.length;
-    
-    // Debug: Log max frequency value occasionally (every 60 frames ~1 second at 60fps)
-    if (Math.random() < 0.016) {
-        const maxFreq = Math.max(...frequencyData);
-        const avgFreq = frequencyData.reduce((a, b) => a + b, 0) / frequencyData.length;
-        const maxTime = Math.max(...timeData);
-        const minTime = Math.min(...timeData);
-        const maxTimeFloat = Math.max(...Array.from(timeDataFloat).map(Math.abs));
-        console.log(`[Visualizer] Max freq: ${maxFreq}, Avg freq: ${avgFreq.toFixed(1)}, Amplitude: ${amplitude.toFixed(4)}, Time range: ${minTime}-${maxTime}, Time float max: ${maxTimeFloat.toFixed(4)}, Context state: ${audioContext ? audioContext.state : 'null'}`);
-        
-        // If all zeros, try to diagnose
-        if (maxFreq === 0 && amplitude < 0.001 && maxTimeFloat < 0.001) {
-            console.warn('[Visualizer] No audio detected! Check:');
-            console.warn('  - Microphone permissions granted?');
-            console.warn('  - Microphone not muted in system settings?');
-            console.warn('  - Audio context state:', audioContext ? audioContext.state : 'null');
-            if (microphoneStream) {
-                const tracks = microphoneStream.getAudioTracks();
-                if (tracks.length > 0) {
-                    console.warn('  - Track muted:', tracks[0].muted);
-                    console.warn('  - Track enabled:', tracks[0].enabled);
-                    console.warn('  - Track readyState:', tracks[0].readyState);
-                }
-            }
-        }
-    }
-    
+
     // Render based on mode
     let rgb;
     switch (visualizerMode) {
-        case 'bars':
-            rgb = renderBars(frequencyData);
-            break;
-        case 'radial':
-            rgb = renderRadial(frequencyData);
-            break;
-        default:
-            rgb = renderBars(frequencyData);
+        case 'bars':   rgb = renderBars(frequencyData); break;
+        case 'radial': rgb = renderRadial(frequencyData); break;
+        default:       rgb = renderBars(frequencyData);
     }
-    
-    // Store current frame for overlay mode
+
+    // Store current frame for overlay blending in app.js
     currentVisualizerFrame = rgb;
-    
-    // Update preview (always smooth)
-    if (rgb && typeof window !== 'undefined' && typeof window.drawPreview === 'function') {
-        window.drawPreview(rgb);
+
+    // Update canvas preview at full rAF speed (smooth)
+    if (typeof window.updatePreview === 'function') {
+        window.updatePreview();
     }
-    
-    // Send to panel (throttled to ~1-2 FPS) - only for fullscreen mode
-    // Overlay mode is handled by app.js applyVisualizerOverlay
-    const now = Date.now();
-    if (now - lastSendTime > 800 && rgb) {
-        if (typeof window !== 'undefined' && 
-            typeof window.isBluetoothConnected === 'function' && 
-            window.isBluetoothConnected() &&
-            typeof window.sendVisualizerFrame === 'function' &&
-            typeof window.visualizerDisplayMode !== 'undefined' &&
-            window.visualizerDisplayMode === 'fullscreen') {
-            window.sendVisualizerFrame(rgb).then(() => {
-                lastSendTime = now;
-            }).catch(err => {
-                console.warn('[Visualizer] Send error:', err);
-            });
-        } else if (typeof window !== 'undefined' && 
-                   typeof window.visualizerDisplayMode !== 'undefined' &&
-                   window.visualizerDisplayMode === 'overlay') {
-            // For overlay mode, trigger preview update and send to device if connected
-            if (typeof window.updatePreview === 'function') {
-                window.updatePreview();
-            }
-            // Also send to device if connected (throttled to avoid flooding)
-            if (window.isBluetoothConnected && window.isBluetoothConnected() && 
-                typeof window.sendCurrentImage === 'function') {
-                window.sendCurrentImage().catch(err => {
-                    console.warn('[Visualizer] Send error:', err);
-                });
-            }
-        }
+
+    // Send to device as fast as the BLE pipeline allows.
+    // app.js's `sending` flag prevents queue buildup — no extra throttle needed.
+    if (window.isBluetoothConnected && window.isBluetoothConnected() &&
+        typeof window.sendCurrentImage === 'function') {
+        window.sendCurrentImage().catch(err => {
+            console.warn('[Visualizer] Send error:', err);
+        });
     }
-    
-    animationFrame = requestAnimationFrame(renderLoop);
+
+    // When hidden, rAF is suspended by the browser. The visibilitychange handler
+    // starts a setInterval fallback and will restart rAF when the tab is shown again.
+    if (!document.hidden) {
+        animationFrame = requestAnimationFrame(renderLoop);
+    }
 }
 
 // ─── Visualization Modes ───────────────────────────────────────────
